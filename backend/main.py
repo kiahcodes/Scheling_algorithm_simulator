@@ -2,10 +2,10 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
-import copy
 
 app = FastAPI()
 
+# allow frontend to call this backend
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -13,20 +13,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ─────────────────────────────────────────
-# Input / Output Models
-# ─────────────────────────────────────────
+
+# -----------------------------------------------
+# INPUT AND OUTPUT DATA STRUCTURES
+# -----------------------------------------------
 
 class Process(BaseModel):
     pid: str
     arrival: int
     burst: int
-    priority: Optional[int] = 1   # lower number = higher priority
+    priority: Optional[int] = 1
 
 class ScheduleRequest(BaseModel):
     processes: List[Process]
     algorithm: str
-    quantum: Optional[int] = 2    # used only by Round Robin variants
+    quantum: Optional[int] = 2
 
 class GanttBlock(BaseModel):
     pid: str
@@ -41,496 +42,386 @@ class ProcessResult(BaseModel):
     completion: int
     turnaround: int
     waiting: int
-    response: int
 
 class ScheduleResponse(BaseModel):
     gantt: List[GanttBlock]
     results: List[ProcessResult]
     avg_waiting: float
     avg_turnaround: float
-    avg_response: float
 
-# ─────────────────────────────────────────
-# Helper: build result metrics from gantt
-# ─────────────────────────────────────────
 
-def build_results(processes, gantt):
-    result_map = {}
-    for p in processes:
-        result_map[p.pid] = {
-            "pid": p.pid,
-            "arrival": p.arrival,
-            "burst": p.burst,
-            "priority": p.priority,
-            "first_run": None,
-            "completion": 0,
-        }
+# -----------------------------------------------
+# HELPER: calculate metrics from gantt chart
+# -----------------------------------------------
+
+def calculate_results(processes, gantt):
+
+    # store completion time and first run time for each process
+    completion_time = {}
 
     for block in gantt:
         pid = block["pid"]
+
         if pid == "IDLE":
             continue
-        if result_map[pid]["first_run"] is None:
-            result_map[pid]["first_run"] = block["start"]
-        result_map[pid]["completion"] = max(result_map[pid]["completion"], block["end"])
+
+        # keep updating — last end time is the completion time
+        completion_time[pid] = block["end"]
 
     results = []
+
     for p in processes:
-        d = result_map[p.pid]
-        tat = d["completion"] - d["arrival"]
-        wt  = tat - p.burst
-        rt  = (d["first_run"] - d["arrival"]) if d["first_run"] is not None else 0
+        ct  = completion_time[p.pid]
+        tat = ct - p.arrival              # turnaround = completion - arrival
+        wt  = tat - p.burst               # waiting = turnaround - burst
+
         results.append(ProcessResult(
-            pid=p.pid, arrival=p.arrival, burst=p.burst,
-            priority=p.priority, completion=d["completion"],
-            turnaround=tat, waiting=wt, response=rt
+            pid=p.pid,
+            arrival=p.arrival,
+            burst=p.burst,
+            priority=p.priority,
+            completion=ct,
+            turnaround=tat,
+            waiting=wt
         ))
+
     return results
 
-def make_response(processes, gantt_dicts):
-    gantt_objs = [GanttBlock(**g) for g in gantt_dicts]
-    results    = build_results(processes, gantt_dicts)
-    n = len(results)
+
+def build_response(processes, gantt):
+    gantt_objects = [GanttBlock(**g) for g in gantt]
+    results       = calculate_results(processes, gantt)
+    n             = len(results)
+
+    avg_waiting    = round(sum(r.waiting    for r in results) / n, 2)
+    avg_turnaround = round(sum(r.turnaround for r in results) / n, 2)
+
     return ScheduleResponse(
-        gantt=gantt_objs,
+        gantt=gantt_objects,
         results=results,
-        avg_waiting=   round(sum(r.waiting    for r in results) / n, 2),
-        avg_turnaround=round(sum(r.turnaround for r in results) / n, 2),
-        avg_response=  round(sum(r.response   for r in results) / n, 2),
+        avg_waiting=avg_waiting,
+        avg_turnaround=avg_turnaround
     )
 
-# ─────────────────────────────────────────
-# 1. FCFS – First Come First Serve
-# ─────────────────────────────────────────
+
+# -----------------------------------------------
+# 1. FCFS — First Come First Serve
+#    sort by arrival time, run one by one
+# -----------------------------------------------
+
 def fcfs(processes):
-    procs = sorted(processes, key=lambda p: (p.arrival, p.pid))
-    time, gantt = 0, []
-    for p in procs:
-        if time < p.arrival:
-            gantt.append({"pid":"IDLE","start":time,"end":p.arrival})
-            time = p.arrival
-        gantt.append({"pid":p.pid,"start":time,"end":time+p.burst})
-        time += p.burst
-    return gantt
-
-# ─────────────────────────────────────────
-# 2. SJF Non-Preemptive
-# ─────────────────────────────────────────
-def sjf_non_preemptive(processes):
-    procs  = [copy.copy(p) for p in processes]
-    done   = []
-    time   = 0
-    gantt  = []
-    remaining = procs[:]
-
-    while remaining:
-        available = [p for p in remaining if p.arrival <= time]
-        if not available:
-            next_arr = min(p.arrival for p in remaining)
-            gantt.append({"pid":"IDLE","start":time,"end":next_arr})
-            time = next_arr
-            continue
-        chosen = min(available, key=lambda p: (p.burst, p.arrival, p.pid))
-        remaining.remove(chosen)
-        gantt.append({"pid":chosen.pid,"start":time,"end":time+chosen.burst})
-        time += chosen.burst
-
-    return gantt
-
-# ─────────────────────────────────────────
-# 3. SJF Preemptive (SRTF)
-# ─────────────────────────────────────────
-def srtf(processes):
-    procs = [{"pid":p.pid,"arrival":p.arrival,"burst":p.burst,
-              "remaining":p.burst,"priority":p.priority} for p in processes]
-    time  = 0
     gantt = []
-    done_count = 0
-    n = len(procs)
-    current_pid = None
+    time  = 0
 
-    while done_count < n:
-        available = [p for p in procs if p["arrival"] <= time and p["remaining"] > 0]
-        if not available:
+    # sort processes by arrival time
+    sorted_processes = sorted(processes, key=lambda p: p.arrival)
+
+    for p in sorted_processes:
+
+        # if CPU is free before this process arrives, add idle time
+        if time < p.arrival:
+            gantt.append({"pid": "IDLE", "start": time, "end": p.arrival})
+            time = p.arrival
+
+        gantt.append({"pid": p.pid, "start": time, "end": time + p.burst})
+        time = time + p.burst
+
+    return gantt
+
+
+# -----------------------------------------------
+# 2. SJF — Shortest Job First (Non-Preemptive)
+#    among arrived processes, pick shortest burst
+# -----------------------------------------------
+
+def sjf(processes):
+    gantt     = []
+    time      = 0
+    remaining = list(processes)   # copy the list
+
+    while len(remaining) > 0:
+
+        # find all processes that have arrived by current time
+        available = [p for p in remaining if p.arrival <= time]
+
+        if len(available) == 0:
+            # no process available, jump to next arrival
+            next_arrival = min(p.arrival for p in remaining)
+            gantt.append({"pid": "IDLE", "start": time, "end": next_arrival})
+            time = next_arrival
+            continue
+
+        # pick the process with shortest burst time
+        chosen = min(available, key=lambda p: p.burst)
+        remaining.remove(chosen)
+
+        gantt.append({"pid": chosen.pid, "start": time, "end": time + chosen.burst})
+        time = time + chosen.burst
+
+    return gantt
+
+
+# -----------------------------------------------
+# 3. SRTF — Shortest Remaining Time First (Preemptive)
+#    every 1 unit of time, pick process with least remaining time
+# -----------------------------------------------
+
+def srtf(processes):
+    gantt = []
+    time  = 0
+
+    # create a copy with remaining burst time for each process
+    process_list = []
+    for p in processes:
+        process_list.append({
+            "pid":       p.pid,
+            "arrival":   p.arrival,
+            "burst":     p.burst,
+            "remaining": p.burst,
+            "priority":  p.priority
+        })
+
+    done_count = 0
+    total      = len(process_list)
+
+    while done_count < total:
+
+        # find all processes that have arrived
+        available = [p for p in process_list if p["arrival"] <= time and p["remaining"] > 0]
+
+        if len(available) == 0:
             time += 1
             continue
-        chosen = min(available, key=lambda p: (p["remaining"], p["arrival"], p["pid"]))
 
-        if gantt and gantt[-1]["pid"] == chosen["pid"]:
+        # pick process with shortest remaining time
+        chosen = min(available, key=lambda p: p["remaining"])
+
+        # add to gantt — if same process continues, just extend the last block
+        if len(gantt) > 0 and gantt[-1]["pid"] == chosen["pid"]:
             gantt[-1]["end"] = time + 1
         else:
-            if gantt and gantt[-1]["pid"] == "IDLE" and gantt[-1]["end"] == time:
-                pass
-            elif not gantt or gantt[-1]["end"] < time:
-                gantt.append({"pid":"IDLE","start":gantt[-1]["end"] if gantt else 0,"end":time})
-            gantt.append({"pid":chosen["pid"],"start":time,"end":time+1})
+            gantt.append({"pid": chosen["pid"], "start": time, "end": time + 1})
 
         chosen["remaining"] -= 1
+        time += 1
+
         if chosen["remaining"] == 0:
             done_count += 1
-        time += 1
 
     return gantt
 
-# ─────────────────────────────────────────
+
+# -----------------------------------------------
 # 4. Round Robin
-# ─────────────────────────────────────────
+#    each process gets quantum time, then goes back to queue
+# -----------------------------------------------
+
 def round_robin(processes, quantum):
-    procs = [{"pid":p.pid,"arrival":p.arrival,"burst":p.burst,
-              "remaining":p.burst,"priority":p.priority} for p in processes]
-    procs.sort(key=lambda p: p["arrival"])
-    queue  = []
-    time   = 0
-    gantt  = []
-    idx    = 0
-    n      = len(procs)
-    done   = 0
+    gantt = []
+    time  = 0
 
-    while done < n:
-        # enqueue newly arrived
-        while idx < n and procs[idx]["arrival"] <= time:
-            queue.append(procs[idx])
-            idx += 1
+    # create a copy with remaining burst time
+    process_list = []
+    for p in sorted(processes, key=lambda p: p.arrival):
+        process_list.append({
+            "pid":       p.pid,
+            "arrival":   p.arrival,
+            "burst":     p.burst,
+            "remaining": p.burst,
+            "priority":  p.priority
+        })
 
-        if not queue:
-            next_arr = procs[idx]["arrival"] if idx < n else time + 1
-            gantt.append({"pid":"IDLE","start":time,"end":next_arr})
-            time = next_arr
+    queue      = []
+    index      = 0    # pointer into process_list for new arrivals
+    done_count = 0
+    total      = len(process_list)
+
+    # add processes that arrive at time 0
+    while index < total and process_list[index]["arrival"] <= time:
+        queue.append(process_list[index])
+        index += 1
+
+    while done_count < total:
+
+        if len(queue) == 0:
+            # queue empty, jump to next arrival
+            next_arrival = process_list[index]["arrival"]
+            gantt.append({"pid": "IDLE", "start": time, "end": next_arrival})
+            time = next_arrival
+
+            while index < total and process_list[index]["arrival"] <= time:
+                queue.append(process_list[index])
+                index += 1
             continue
 
+        # pick next process from front of queue
         p = queue.pop(0)
-        run = min(quantum, p["remaining"])
-        gantt.append({"pid":p["pid"],"start":time,"end":time+run})
-        time += run
-        p["remaining"] -= run
 
-        # enqueue arrivals during this slice
-        while idx < n and procs[idx]["arrival"] <= time:
-            queue.append(procs[idx])
-            idx += 1
+        # run for quantum time or until it finishes
+        run_time = min(quantum, p["remaining"])
+        gantt.append({"pid": p["pid"], "start": time, "end": time + run_time})
+        time            += run_time
+        p["remaining"]  -= run_time
+
+        # add newly arrived processes to queue during this slice
+        while index < total and process_list[index]["arrival"] <= time:
+            queue.append(process_list[index])
+            index += 1
 
         if p["remaining"] > 0:
+            # process not finished, put it back at end of queue
             queue.append(p)
         else:
-            done += 1
+            done_count += 1
 
     return gantt
 
-# ─────────────────────────────────────────
+
+# -----------------------------------------------
 # 5. Priority Non-Preemptive
-# ─────────────────────────────────────────
+#    among arrived processes, pick highest priority (1 = highest)
+# -----------------------------------------------
+
 def priority_non_preemptive(processes):
-    procs     = [copy.copy(p) for p in processes]
-    remaining = procs[:]
-    time      = 0
     gantt     = []
+    time      = 0
+    remaining = list(processes)
 
-    while remaining:
+    while len(remaining) > 0:
+
         available = [p for p in remaining if p.arrival <= time]
-        if not available:
-            next_arr = min(p.arrival for p in remaining)
-            gantt.append({"pid":"IDLE","start":time,"end":next_arr})
-            time = next_arr
+
+        if len(available) == 0:
+            next_arrival = min(p.arrival for p in remaining)
+            gantt.append({"pid": "IDLE", "start": time, "end": next_arrival})
+            time = next_arrival
             continue
-        chosen = min(available, key=lambda p: (p.priority, p.arrival, p.pid))
+
+        # pick process with lowest priority number (1 = highest priority)
+        chosen = min(available, key=lambda p: p.priority)
         remaining.remove(chosen)
-        gantt.append({"pid":chosen.pid,"start":time,"end":time+chosen.burst})
-        time += chosen.burst
+
+        gantt.append({"pid": chosen.pid, "start": time, "end": time + chosen.burst})
+        time = time + chosen.burst
 
     return gantt
 
-# ─────────────────────────────────────────
+
+# -----------------------------------------------
 # 6. Priority Preemptive
-# ─────────────────────────────────────────
+#    every 1 unit, check if higher priority process arrived
+# -----------------------------------------------
+
 def priority_preemptive(processes):
-    procs = [{"pid":p.pid,"arrival":p.arrival,"burst":p.burst,
-              "remaining":p.burst,"priority":p.priority} for p in processes]
-    time  = 0
     gantt = []
-    done  = 0
-    n     = len(procs)
+    time  = 0
 
-    while done < n:
-        available = [p for p in procs if p["arrival"] <= time and p["remaining"] > 0]
-        if not available:
+    process_list = []
+    for p in processes:
+        process_list.append({
+            "pid":       p.pid,
+            "arrival":   p.arrival,
+            "burst":     p.burst,
+            "remaining": p.burst,
+            "priority":  p.priority
+        })
+
+    done_count = 0
+    total      = len(process_list)
+
+    while done_count < total:
+
+        available = [p for p in process_list if p["arrival"] <= time and p["remaining"] > 0]
+
+        if len(available) == 0:
             time += 1
             continue
-        chosen = min(available, key=lambda p: (p["priority"], p["arrival"], p["pid"]))
 
-        if gantt and gantt[-1]["pid"] == chosen["pid"]:
+        # pick process with highest priority (lowest number)
+        chosen = min(available, key=lambda p: p["priority"])
+
+        # extend last gantt block if same process is still running
+        if len(gantt) > 0 and gantt[-1]["pid"] == chosen["pid"]:
             gantt[-1]["end"] = time + 1
         else:
-            gantt.append({"pid":chosen["pid"],"start":time,"end":time+1})
+            gantt.append({"pid": chosen["pid"], "start": time, "end": time + 1})
 
         chosen["remaining"] -= 1
-        if chosen["remaining"] == 0:
-            done += 1
         time += 1
 
-    return gantt
-
-# ─────────────────────────────────────────
-# 7. LRTF – Longest Remaining Time First (Preemptive)
-# ─────────────────────────────────────────
-def lrtf(processes):
-    procs = [{"pid":p.pid,"arrival":p.arrival,"burst":p.burst,
-              "remaining":p.burst,"priority":p.priority} for p in processes]
-    time  = 0
-    gantt = []
-    done  = 0
-    n     = len(procs)
-
-    while done < n:
-        available = [p for p in procs if p["arrival"] <= time and p["remaining"] > 0]
-        if not available:
-            time += 1
-            continue
-        chosen = max(available, key=lambda p: (p["remaining"], p["pid"]))
-
-        if gantt and gantt[-1]["pid"] == chosen["pid"]:
-            gantt[-1]["end"] = time + 1
-        else:
-            gantt.append({"pid":chosen["pid"],"start":time,"end":time+1})
-
-        chosen["remaining"] -= 1
         if chosen["remaining"] == 0:
-            done += 1
-        time += 1
+            done_count += 1
 
     return gantt
 
-# ─────────────────────────────────────────
-# 8. LJF Non-Preemptive – Longest Job First
-# ─────────────────────────────────────────
-def ljf_non_preemptive(processes):
-    procs     = [copy.copy(p) for p in processes]
-    remaining = procs[:]
-    time      = 0
-    gantt     = []
 
-    while remaining:
-        available = [p for p in remaining if p.arrival <= time]
-        if not available:
-            next_arr = min(p.arrival for p in remaining)
-            gantt.append({"pid":"IDLE","start":time,"end":next_arr})
-            time = next_arr
-            continue
-        chosen = max(available, key=lambda p: (p.burst, p.arrival))
-        remaining.remove(chosen)
-        gantt.append({"pid":chosen.pid,"start":time,"end":time+chosen.burst})
-        time += chosen.burst
+# -----------------------------------------------
+# 7. HRRN — Highest Response Ratio Next
+#    response ratio = (waiting time + burst) / burst
+#    pick process with highest ratio
+# -----------------------------------------------
 
-    return gantt
-
-# ─────────────────────────────────────────
-# 9. HRRN – Highest Response Ratio Next (Non-Preemptive)
-# ─────────────────────────────────────────
 def hrrn(processes):
-    procs     = [copy.copy(p) for p in processes]
-    remaining = procs[:]
-    time      = 0
     gantt     = []
-
-    while remaining:
-        available = [p for p in remaining if p.arrival <= time]
-        if not available:
-            next_arr = min(p.arrival for p in remaining)
-            gantt.append({"pid":"IDLE","start":time,"end":next_arr})
-            time = next_arr
-            continue
-        # Response Ratio = (waiting_time + burst) / burst
-        def ratio(p):
-            wait = time - p.arrival
-            return (wait + p.burst) / p.burst
-        chosen = max(available, key=ratio)
-        remaining.remove(chosen)
-        gantt.append({"pid":chosen.pid,"start":time,"end":time+chosen.burst})
-        time += chosen.burst
-
-    return gantt
-
-# ─────────────────────────────────────────
-# 10. Multilevel Queue (Non-Preemptive)
-#     Queue 0 → priority 1  (high)
-#     Queue 1 → priority 2  (medium)
-#     Queue 2 → priority 3+ (low)
-#     Within each queue: FCFS
-# ─────────────────────────────────────────
-def multilevel_queue(processes):
-    def queue_of(p):
-        if p.priority == 1:   return 0
-        elif p.priority == 2: return 1
-        else:                 return 2
-
-    procs     = sorted(processes, key=lambda p: p.arrival)
-    remaining = [copy.copy(p) for p in procs]
     time      = 0
-    gantt     = []
+    remaining = list(processes)
 
-    while remaining:
-        # Find processes arrived and pick highest queue first, then FCFS within
+    while len(remaining) > 0:
+
         available = [p for p in remaining if p.arrival <= time]
-        if not available:
-            next_arr = min(p.arrival for p in remaining)
-            gantt.append({"pid":"IDLE","start":time,"end":next_arr})
-            time = next_arr
+
+        if len(available) == 0:
+            next_arrival = min(p.arrival for p in remaining)
+            gantt.append({"pid": "IDLE", "start": time, "end": next_arrival})
+            time = next_arrival
             continue
-        chosen = min(available, key=lambda p: (queue_of(p), p.arrival, p.pid))
+
+        # calculate response ratio for each available process
+        def response_ratio(p):
+            waiting_time = time - p.arrival
+            return (waiting_time + p.burst) / p.burst
+
+        chosen = max(available, key=response_ratio)
         remaining.remove(chosen)
-        gantt.append({"pid":chosen.pid,"start":time,"end":time+chosen.burst})
-        time += chosen.burst
+
+        gantt.append({"pid": chosen.pid, "start": time, "end": time + chosen.burst})
+        time = time + chosen.burst
 
     return gantt
 
-# ─────────────────────────────────────────
-# 11. Multilevel Feedback Queue
-#     3 queues: Q0(RR q=2), Q1(RR q=4), Q2(FCFS)
-#     New process → Q0; demoted if not finished in slice
-# ─────────────────────────────────────────
-def multilevel_feedback_queue(processes):
-    procs = sorted(
-        [{"pid":p.pid,"arrival":p.arrival,"burst":p.burst,
-          "remaining":p.burst,"priority":p.priority,"queue":0}
-         for p in processes],
-        key=lambda p: p["arrival"]
-    )
-    quantums = [2, 4, float('inf')]   # Q0, Q1, Q2
-    queues   = [[], [], []]
-    time     = 0
-    gantt    = []
-    idx      = 0
-    n        = len(procs)
-    done     = 0
 
-    def enqueue_arrived():
-        nonlocal idx
-        while idx < n and procs[idx]["arrival"] <= time:
-            queues[0].append(procs[idx])
-            idx += 1
-
-    enqueue_arrived()
-
-    while done < n:
-        # pick highest non-empty queue
-        chosen_q = None
-        for qi in range(3):
-            if queues[qi]:
-                chosen_q = qi
-                break
-
-        if chosen_q is None:
-            if idx < n:
-                next_arr = procs[idx]["arrival"]
-                gantt.append({"pid":"IDLE","start":time,"end":next_arr})
-                time = next_arr
-                enqueue_arrived()
-            continue
-
-        p   = queues[chosen_q].pop(0)
-        q_t = quantums[chosen_q]
-        run = min(q_t, p["remaining"]) if q_t != float('inf') else p["remaining"]
-
-        gantt.append({"pid":p["pid"],"start":time,"end":time+run})
-        time += run
-        p["remaining"] -= run
-        enqueue_arrived()
-
-        if p["remaining"] == 0:
-            done += 1
-        else:
-            next_q = min(chosen_q + 1, 2)
-            p["queue"] = next_q
-            queues[next_q].append(p)
-
-    return gantt
-
-# ─────────────────────────────────────────
-# 12. Aging (Priority with aging to prevent starvation)
-#     Aging: every 5 time units, boost waiting process priority by 1
-# ─────────────────────────────────────────
-def aging_priority(processes):
-    procs = [{"pid":p.pid,"arrival":p.arrival,"burst":p.burst,
-              "remaining":p.burst,"base_priority":p.priority,
-              "current_priority":p.priority,"wait_since":p.arrival,
-              "priority":p.priority} for p in processes]
-    time  = 0
-    gantt = []
-    done  = 0
-    n     = len(procs)
-    AGING_INTERVAL = 5
-
-    while done < n:
-        available = [p for p in procs if p["arrival"] <= time and p["remaining"] > 0]
-        if not available:
-            time += 1
-            continue
-
-        # Apply aging: boost priority of long-waiting processes
-        for p in available:
-            waited = time - p["wait_since"]
-            boost  = waited // AGING_INTERVAL
-            p["current_priority"] = max(1, p["base_priority"] - boost)
-
-        chosen = min(available, key=lambda p: (p["current_priority"], p["arrival"], p["pid"]))
-
-        if gantt and gantt[-1]["pid"] == chosen["pid"]:
-            gantt[-1]["end"] = time + 1
-        else:
-            gantt.append({"pid":chosen["pid"],"start":time,"end":time+1})
-            chosen["wait_since"] = time   # reset wait timer when scheduled
-
-        chosen["remaining"] -= 1
-        if chosen["remaining"] == 0:
-            done += 1
-        time += 1
-
-    return gantt
-
-# ─────────────────────────────────────────
-# Main endpoint
-# ─────────────────────────────────────────
-ALGORITHMS = {
-    "FCFS":   fcfs,
-    "SJF":    sjf_non_preemptive,
-    "SRTF":   srtf,
-    "RR":     lambda p: round_robin(p, 2),          # quantum passed via request
-    "PNP":    priority_non_preemptive,
-    "PP":     priority_preemptive,
-    "LRTF":   lrtf,
-    "LJF":    ljf_non_preemptive,
-    "HRRN":   hrrn,
-    "MLQ":    multilevel_queue,
-    "MLFQ":   multilevel_feedback_queue,
-    "AGING":  aging_priority,
-}
+# -----------------------------------------------
+# MAIN ENDPOINT
+# -----------------------------------------------
 
 @app.post("/schedule", response_model=ScheduleResponse)
 def schedule(req: ScheduleRequest):
-    algo = req.algorithm.upper()
-    procs = req.processes
 
-    if algo == "RR":
-        gantt = round_robin(procs, req.quantum)
+    algo      = req.algorithm.upper()
+    processes = req.processes
+
+    if algo == "FCFS":
+        gantt = fcfs(processes)
+
+    elif algo == "SJF":
+        gantt = sjf(processes)
+
+    elif algo == "SRTF":
+        gantt = srtf(processes)
+
+    elif algo == "RR":
+        gantt = round_robin(processes, req.quantum)
+
+    elif algo == "PNP":
+        gantt = priority_non_preemptive(processes)
+
+    elif algo == "PP":
+        gantt = priority_preemptive(processes)
+
+    elif algo == "HRRN":
+        gantt = hrrn(processes)
+
     else:
-        gantt = ALGORITHMS[algo](procs)
+        return {"error": "Unknown algorithm"}
 
-    return make_response(procs, gantt)
-
-@app.get("/algorithms")
-def get_algorithms():
-    return {
-        "algorithms": [
-            {"id":"FCFS",  "name":"First Come First Serve",            "preemptive":False, "needs_quantum":False, "needs_priority":False},
-            {"id":"SJF",   "name":"Shortest Job First (Non-Preemptive)","preemptive":False, "needs_quantum":False, "needs_priority":False},
-            {"id":"SRTF",  "name":"Shortest Remaining Time First",      "preemptive":True,  "needs_quantum":False, "needs_priority":False},
-            {"id":"RR",    "name":"Round Robin",                        "preemptive":True,  "needs_quantum":True,  "needs_priority":False},
-            {"id":"PNP",   "name":"Priority (Non-Preemptive)",          "preemptive":False, "needs_quantum":False, "needs_priority":True},
-            {"id":"PP",    "name":"Priority (Preemptive)",              "preemptive":True,  "needs_quantum":False, "needs_priority":True},
-            {"id":"LRTF",  "name":"Longest Remaining Time First",       "preemptive":True,  "needs_quantum":False, "needs_priority":False},
-            {"id":"LJF",   "name":"Longest Job First (Non-Preemptive)", "preemptive":False, "needs_quantum":False, "needs_priority":False},
-            {"id":"HRRN",  "name":"Highest Response Ratio Next",        "preemptive":False, "needs_quantum":False, "needs_priority":False},
-            {"id":"MLQ",   "name":"Multilevel Queue",                   "preemptive":False, "needs_quantum":False, "needs_priority":True},
-            {"id":"MLFQ",  "name":"Multilevel Feedback Queue",          "preemptive":True,  "needs_quantum":False, "needs_priority":False},
-            {"id":"AGING", "name":"Priority with Aging",                "preemptive":True,  "needs_quantum":False, "needs_priority":True},
-        ]
-    }
+    return build_response(processes, gantt)
